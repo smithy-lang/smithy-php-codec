@@ -67,18 +67,24 @@ final class JsonDeserializer implements ShapeDeserializerInterface
         if ($this->parsed === null) {
             return;
         }
-        // @httpPayload unions treat the whole document as the union value.
-        if ($schema->type === ShapeType::Union->value) {
-            $members[0] = $this->readUnion($schema, $this->parsed);
-            return;
-        }
 
-        if (!\is_array($this->parsed)) {
-            // Only JSON objects can populate a struct.
-            return;
-        }
+        try {
+            // @httpPayload unions treat the whole document as the union value.
+            if ($schema->type === ShapeType::Union->value) {
+                $members[0] = $this->readUnion($schema, $this->parsed);
+                return;
+            }
 
-        $this->readStruct($schema, $this->parsed, $members);
+            if (!\is_array($this->parsed)) {
+                // Only JSON objects can populate a struct.
+                return;
+            }
+
+            $this->readStruct($schema, $this->parsed, $members);
+        } catch (\InvalidArgumentException $e) {
+            // Unparsable timestamp text.
+            throw new DeserializationException($e->getMessage(), 0, $e);
+        }
     }
 
     /**
@@ -292,18 +298,35 @@ final class JsonDeserializer implements ShapeDeserializerInterface
     }
 
     /**
+     * Convert a non-string scalar to text. Only members that read text come
+     * here, and a JSON array or object cannot be one.
+     */
+    private static function text(mixed $value): string
+    {
+        if (\is_array($value)) {
+            throw new DeserializationException(
+                'Expected a JSON scalar value.'
+            );
+        }
+
+        return (string) $value;
+    }
+
+    /**
      * Read one wire value using a ShapeType-directed dispatch.
      */
     private function readValue(int $type, mixed $value, mixed $context = null): mixed
     {
         switch ($type) {
             case ShapeType::String_->value:
-                return (string) $value;
+                return \is_string($value) ? $value : self::text($value);
 
             case ShapeType::Enum->value:
                 return $context !== null
-                    ? $context::fromValue((string) $value)
-                    : (string) $value;
+                    ? $context::fromValue(
+                        \is_string($value) ? $value : self::text($value)
+                    )
+                    : (\is_string($value) ? $value : self::text($value));
 
             case ShapeType::Boolean->value:
                 return (bool) $value;
@@ -330,13 +353,20 @@ final class JsonDeserializer implements ShapeDeserializerInterface
                 };
 
             case ShapeType::BigInteger->value:
-                return new BigInteger((string) $value);
+                return new BigInteger(
+                    \is_string($value) ? $value : self::text($value)
+                );
 
             case ShapeType::BigDecimal->value:
-                return new BigDecimal((string) $value);
+                return new BigDecimal(
+                    \is_string($value) ? $value : self::text($value)
+                );
 
             case ShapeType::Blob->value:
-                return \base64_decode((string) $value, true) ?: '';
+                return \base64_decode(
+                    \is_string($value) ? $value : self::text($value),
+                    true
+                ) ?: '';
 
             case ShapeType::Timestamp->value:
                 $fmt = ($this->honorTimestampFormatTrait
@@ -344,10 +374,11 @@ final class JsonDeserializer implements ShapeDeserializerInterface
                     : null
                 ) ?? $this->settings->defaultTimestampFormat;
                 return $fmt === TimestampFormat::EpochSeconds
-                    ? ((\is_int($value) || \is_float($value))
-                        ? (float) $value
-                        : (float) (string) $value)
-                    : $fmt->parse((string) $value);
+                    && (\is_int($value) || \is_float($value))
+                    ? (float) $value
+                    : $fmt->parse(
+                        \is_string($value) ? $value : self::text($value)
+                    );
 
             case ShapeType::Structure->value:
                 return $this->readNestedStruct($context, $value);

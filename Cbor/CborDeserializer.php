@@ -121,14 +121,19 @@ final class CborDeserializer implements ShapeDeserializerInterface
         $this->idx = 0;
         $this->depth = 0;
 
-        if ($schema->type === self::TYPE_UNION) {
-            static $unionExtKey = null;
-            $unionExtKey ??= CborSchemaExtensionProvider::key();
-            /** @var CborSchemaExtension|null $info */
-            $info = $schema->getExtension($unionExtKey);
-            $members[0] = $this->readUnion($schema, $info);
-        } else {
-            $this->readStruct($schema, $members);
+        try {
+            if ($schema->type === self::TYPE_UNION) {
+                static $unionExtKey = null;
+                $unionExtKey ??= CborSchemaExtensionProvider::key();
+                /** @var CborSchemaExtension|null $info */
+                $info = $schema->getExtension($unionExtKey);
+                $members[0] = $this->readUnion($schema, $info);
+            } else {
+                $this->readStruct($schema, $members);
+            }
+        } catch (\InvalidArgumentException $e) {
+            // Unparsable timestamp text.
+            throw new DeserializationException($e->getMessage(), 0, $e);
         }
 
         if ($this->idx !== $this->length) {
@@ -1943,6 +1948,10 @@ final class CborDeserializer implements ShapeDeserializerInterface
             }
 
             $key = $this->readUntypedValue();
+            if (\is_array($key) || \is_object($key)) {
+                $this->malformed();
+            }
+
             $out[(string) $key] = $this->readUntypedValue();
         }
 

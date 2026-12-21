@@ -54,14 +54,22 @@ final class XmlDeserializer implements ShapeDeserializerInterface
      */
     public function deserialize(Schema $schema, array &$members): void
     {
-        if ($schema->type === ShapeType::Union->value) {
-            // httpPayload union bodies use the current root as the union payload.
-            $members[0] = $this->readUnionFromElement($this->element, $schema);
+        try {
+            if ($schema->type === ShapeType::Union->value) {
+                // httpPayload union bodies use the current root as the union payload.
+                $members[0] = $this->readUnionFromElement(
+                    $this->element,
+                    $schema
+                );
 
-            return;
+                return;
+            }
+
+            $this->readStructFromElement($this->element, $schema, $members);
+        } catch (\InvalidArgumentException $e) {
+            // Unparsable timestamp text.
+            throw new DeserializationException($e->getMessage(), 0, $e);
         }
-
-        $this->readStructFromElement($this->element, $schema, $members);
     }
 
     /**
