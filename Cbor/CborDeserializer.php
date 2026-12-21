@@ -14,7 +14,6 @@ use Smithy\Codec\Exception\DeserializationException;
 use Smithy\Core\Serde\Schema;
 use Smithy\Core\Serde\SerializableShapeInterface;
 use Smithy\Core\Serde\ShapeDeserializerInterface;
-use Smithy\Core\Shape\ShapeType;
 use Smithy\Core\Serde\TimestampFormat;
 use Smithy\Core\Shape\BigDecimal;
 use Smithy\Core\Shape\BigInteger;
@@ -64,6 +63,28 @@ final class CborDeserializer implements ShapeDeserializerInterface
 
     private const MAX_DEPTH = 128;
 
+    // Literal ShapeType values let PHP compile the type switches to jump
+    // tables. CborDeserializerTest checks each against the enum.
+    private const TYPE_BOOLEAN = 1;
+    private const TYPE_BYTE = 2;
+    private const TYPE_SHORT = 3;
+    private const TYPE_INTEGER = 4;
+    private const TYPE_LONG = 5;
+    private const TYPE_FLOAT = 6;
+    private const TYPE_DOUBLE = 7;
+    private const TYPE_BIG_INTEGER = 8;
+    private const TYPE_BIG_DECIMAL = 9;
+    private const TYPE_STRING = 10;
+    private const TYPE_BLOB = 11;
+    private const TYPE_TIMESTAMP = 12;
+    private const TYPE_LIST = 13;
+    private const TYPE_MAP = 14;
+    private const TYPE_STRUCTURE = 15;
+    private const TYPE_UNION = 16;
+    private const TYPE_ENUM = 17;
+    private const TYPE_INT_ENUM = 18;
+    private const TYPE_DOCUMENT = 19;
+
     private readonly CborCodecSettings $settings;
     private readonly bool $honorTimestampFormatTrait;
     private readonly string $payload;
@@ -100,7 +121,7 @@ final class CborDeserializer implements ShapeDeserializerInterface
         $this->idx = 0;
         $this->depth = 0;
 
-        if ($schema->type === ShapeType::Union->value) {
+        if ($schema->type === self::TYPE_UNION) {
             static $unionExtKey = null;
             $unionExtKey ??= CborSchemaExtensionProvider::key();
             /** @var CborSchemaExtension|null $info */
@@ -123,12 +144,18 @@ final class CborDeserializer implements ShapeDeserializerInterface
      *
      * @param array<int, mixed> $members
      */
-    private function readStruct(Schema $schema, array &$members): void
+    private function readStruct(
+        Schema $schema,
+        array &$members,
+        ?CborSchemaExtension $info = null
+    ): void
     {
-        static $extKey = null;
-        $extKey ??= CborSchemaExtensionProvider::key();
-        /** @var CborSchemaExtension|null $info */
-        $info = $schema->getExtension($extKey);
+        if ($info === null) {
+            static $extKey = null;
+            $extKey ??= CborSchemaExtensionProvider::key();
+            /** @var CborSchemaExtension|null $info */
+            $info = $schema->getExtension($extKey);
+        }
         if (!$info) {
             return;
         }
@@ -148,12 +175,8 @@ final class CborDeserializer implements ShapeDeserializerInterface
         $orderedTypes = $info->orderedMemberTypes;
         $orderedNameBytes = $info->orderedMemberNameBytes;
         $orderedNameLengths = $info->orderedMemberNameLengths;
-        $memberSlotByName = $info->memberSlotByName;
-        $maxNameLength = $info->maxMemberNameLength;
         $orderedLookup1 = $info->orderedMemberLookup1;
         $orderedLookup2 = $info->orderedMemberLookup2;
-        $orderedLookup3 = $info->orderedMemberLookup3;
-        $orderedLookup4 = $info->orderedMemberLookup4;
         $orderedTargetClasses = $info->orderedMemberResolvedTargetClasses;
         $orderedTargetSchemas = $info->orderedMemberResolvedTargetSchemas;
         $orderedCount = \count($orderedSchemas);
@@ -176,9 +199,11 @@ final class CborDeserializer implements ShapeDeserializerInterface
             }
 
             $memberSlot = -1;
-            $initial = $this->readInitialByte();
+            if ($this->idx >= $payloadLength) {
+                $this->malformed();
+            }
 
-            $infoByte = $initial & 0x1F;
+            $infoByte = \ord($payload[$this->idx++]) & 0x1F;
             if ($infoByte === self::INFO_INDEFINITE) {
                 $wireKey = '';
                 while (true) {
@@ -218,7 +243,9 @@ final class CborDeserializer implements ShapeDeserializerInterface
                     }
                 }
             } else {
-                $length = $this->readLengthFromInfo($infoByte);
+                $length = $infoByte < self::INFO_ONE_BYTE
+                    ? $infoByte
+                    : $this->readLengthFromInfo($infoByte);
                 if ($this->idx + $length > $payloadLength) {
                     $this->malformed();
                 }
@@ -241,7 +268,7 @@ final class CborDeserializer implements ShapeDeserializerInterface
                         break;
 
                     case 3:
-                        $memberSlot = $orderedLookup3[
+                        $memberSlot = $info->orderedMemberLookup3[
                             (\ord($payload[$start]) << 16)
                             | (\ord($payload[$start + 1]) << 8)
                             | \ord($payload[$start + 2])
@@ -249,7 +276,7 @@ final class CborDeserializer implements ShapeDeserializerInterface
                         break;
 
                     case 4:
-                        $memberSlot = $orderedLookup4[
+                        $memberSlot = $info->orderedMemberLookup4[
                             (\ord($payload[$start]) << 24)
                             | (\ord($payload[$start + 1]) << 16)
                             | (\ord($payload[$start + 2]) << 8)
@@ -278,8 +305,8 @@ final class CborDeserializer implements ShapeDeserializerInterface
                 }
 
                 // Skip the copy for names longer than any member.
-                if ($memberSlot < 0 && $length <= $maxNameLength) {
-                    $memberSlot = $memberSlotByName[
+                if ($memberSlot < 0 && $length <= $info->maxMemberNameLength) {
+                    $memberSlot = $info->memberSlotByName[
                         \substr($payload, $start, $length)
                     ] ?? -1;
                     if ($memberSlot >= 0) {
@@ -293,16 +320,103 @@ final class CborDeserializer implements ShapeDeserializerInterface
                 continue;
             }
 
-            if ($this->idx < $payloadLength
-                && (($byte = \ord($payload[$this->idx])) === 0xF6
-                    || $byte === 0xF7)
-            ) {
-                $this->idx++;
-                continue;
+            $memberType = $orderedTypes[$memberSlot];
+            if ($this->idx < $payloadLength) {
+                $idx = $this->idx;
+                $head = \ord($payload[$idx]);
+                if ($head === 0xF6 || $head === 0xF7) {
+                    $this->idx++;
+                    continue;
+                }
+
+                // Short strings, small integers and booleans are read here.
+                // Every other value goes through readValue().
+                switch ($memberType) {
+                    case self::TYPE_STRING:
+                    case self::TYPE_BLOB:
+                        $stringLength = $head & 0x1F;
+                        if ($stringLength < self::INFO_ONE_BYTE
+                            && $idx + 1 + $stringLength <= $payloadLength
+                        ) {
+                            $this->idx = $idx + 1 + $stringLength;
+                            $members[$orderedIndexes[$memberSlot]] = \substr(
+                                $payload,
+                                $idx + 1,
+                                $stringLength
+                            );
+                            continue 2;
+                        }
+                        break;
+
+                    case self::TYPE_BOOLEAN:
+                        $this->idx = $idx + 1;
+                        $members[$orderedIndexes[$memberSlot]] =
+                            $head === 0xF5;
+                        continue 2;
+
+                    case self::TYPE_BYTE:
+                    case self::TYPE_SHORT:
+                    case self::TYPE_INTEGER:
+                    case self::TYPE_LONG:
+                        if ($head < 0x18) {
+                            $this->idx = $idx + 1;
+                            $members[$orderedIndexes[$memberSlot]] = $head;
+                            continue 2;
+                        }
+                        if ($head === 0x18 && $idx + 2 <= $payloadLength) {
+                            $this->idx = $idx + 2;
+                            $members[$orderedIndexes[$memberSlot]] =
+                                \ord($payload[$idx + 1]);
+                            continue 2;
+                        }
+                        if ($head === 0x19 && $idx + 3 <= $payloadLength) {
+                            $this->idx = $idx + 3;
+                            $members[$orderedIndexes[$memberSlot]] =
+                                (\ord($payload[$idx + 1]) << 8)
+                                | \ord($payload[$idx + 2]);
+                            continue 2;
+                        }
+                        if ($head === 0x1A && $idx + 5 <= $payloadLength) {
+                            $this->idx = $idx + 5;
+                            $members[$orderedIndexes[$memberSlot]] =
+                                (\unpack('N', $payload, $idx + 1)
+                                    ?: $this->malformed())[1];
+                            continue 2;
+                        }
+                        // A value above PHP_INT_MAX goes to readValue().
+                        if ($head === 0x1B
+                            && $idx + 9 <= $payloadLength
+                            && \ord($payload[$idx + 1]) < 0x80
+                        ) {
+                            $this->idx = $idx + 9;
+                            $members[$orderedIndexes[$memberSlot]] =
+                                (\unpack('J', $payload, $idx + 1)
+                                    ?: $this->malformed())[1];
+                            continue 2;
+                        }
+                        break;
+
+                    case self::TYPE_ENUM:
+                        $stringLength = $head & 0x1F;
+                        $targetClass = $orderedTargetClasses[$memberSlot];
+                        if ($stringLength < self::INFO_ONE_BYTE
+                            && $targetClass !== null
+                            && $idx + 1 + $stringLength <= $payloadLength
+                        ) {
+                            $this->idx = $idx + 1 + $stringLength;
+                            $members[$orderedIndexes[$memberSlot]] =
+                                $targetClass::fromValue(\substr(
+                                    $payload,
+                                    $idx + 1,
+                                    $stringLength
+                                ));
+                            continue 2;
+                        }
+                        break;
+                }
             }
 
             $memberIndex = $orderedIndexes[$memberSlot];
-            $memberType = $orderedTypes[$memberSlot];
             $memberSchema = $orderedSchemas[$memberSlot];
             $resolvedTargetClass = $orderedTargetClasses[$memberSlot];
             $resolvedTargetSchema = $orderedTargetSchemas[$memberSlot];
@@ -316,6 +430,73 @@ final class CborDeserializer implements ShapeDeserializerInterface
         }
 
         $this->depth--;
+    }
+
+    /**
+     * Read a union list item or map value.
+     *
+     * Decodes the canonical form, a definite one-entry map whose key is at
+     * most two bytes and whose value is not null, with few local variables.
+     * Every other form is read by readUnion().
+     */
+    private function readUnionItem(
+        Schema $schema,
+        CborSchemaExtension $info
+    ): ?SerializableShapeInterface
+    {
+        $payload = $this->payload;
+        $idx = $this->idx;
+        $targetClass = $info->resolvedTargetClass;
+
+        // Entry head, key head, key bytes and value head all fit in range.
+        if ($targetClass !== null
+            && $idx + 6 <= $this->length
+            && $payload[$idx] === "\xA1"
+            && ($keyLength = \ord($payload[$idx + 1]) ^ 0x60) >= 1
+            && $keyLength <= 2
+        ) {
+            $slot = $keyLength === 1
+                ? $info->orderedMemberLookup1[\ord($payload[$idx + 2])] ?? -1
+                : $info->orderedMemberLookup2[
+                    (\ord($payload[$idx + 2]) << 8)
+                    | \ord($payload[$idx + 3])
+                ] ?? -1;
+            $entry = $info->unionDecodeEntries[$slot] ?? null;
+            $valueIdx = $idx + 2 + $keyLength;
+            $head = \ord($payload[$valueIdx]);
+            // A null value (0xF6, 0xF7) is read by readUnion().
+            if ($entry !== null && $head !== 0xF6 && $head !== 0xF7) {
+                // Guard nested payload depth.
+                if (++$this->depth > self::MAX_DEPTH) {
+                    $this->malformed();
+                }
+                if (($entry[2] === self::TYPE_STRING
+                        || $entry[2] === self::TYPE_BLOB)
+                    && $head >= 0x40
+                    && $head < 0x80
+                    && ($stringLength = $head & 0x1F) < 24
+                    && $valueIdx + 1 + $stringLength <= $this->length
+                ) {
+                    $this->idx = $valueIdx + 1 + $stringLength;
+                    $value = \substr($payload, $valueIdx + 1, $stringLength);
+                } else {
+                    $this->idx = $valueIdx;
+                    $value = $this->readValue(
+                        $entry[2],
+                        $entry[3],
+                        $entry[4],
+                        $entry[5]
+                    );
+                }
+                $this->depth--;
+
+                return $info->hasIndexedUnionFactory
+                    ? $targetClass::createByIndex($entry[0], $value)
+                    : $targetClass::create($entry[1], $value);
+            }
+        }
+
+        return $this->readUnion($schema, $info);
     }
 
     /**
@@ -460,9 +641,9 @@ final class CborDeserializer implements ShapeDeserializerInterface
             } else {
                 $entry = $decodeEntries[$memberSlot];
                 switch ($entry[2]) {
-                    case ShapeType::Blob->value:
-                    case ShapeType::String_->value:
-                    case ShapeType::Enum->value:
+                    case self::TYPE_BLOB:
+                    case self::TYPE_STRING:
+                    case self::TYPE_ENUM:
                         if ($this->idx >= $payloadLength) {
                             $this->malformed();
                         }
@@ -481,25 +662,25 @@ final class CborDeserializer implements ShapeDeserializerInterface
                                 $stringInfo
                             );
                         }
-                        if ($entry[2] === ShapeType::Enum->value
+                        if ($entry[2] === self::TYPE_ENUM
                             && $entry[4] !== null
                         ) {
                             $value = $entry[4]::fromValue($value);
                         }
                         break;
 
-                    case ShapeType::Boolean->value:
+                    case self::TYPE_BOOLEAN:
                         if ($this->idx >= $payloadLength) {
                             $this->malformed();
                         }
                         $value = \ord($payload[$this->idx++]) === 0xF5;
                         break;
 
-                    case ShapeType::Byte->value:
-                    case ShapeType::Short->value:
-                    case ShapeType::Integer->value:
-                    case ShapeType::Long->value:
-                    case ShapeType::IntEnum->value:
+                    case self::TYPE_BYTE:
+                    case self::TYPE_SHORT:
+                    case self::TYPE_INTEGER:
+                    case self::TYPE_LONG:
+                    case self::TYPE_INT_ENUM:
                         if ($this->idx >= $payloadLength) {
                             $this->malformed();
                         }
@@ -508,15 +689,15 @@ final class CborDeserializer implements ShapeDeserializerInterface
                             $numericInitial >> 5,
                             $numericInitial & 0x1F
                         );
-                        if ($entry[2] === ShapeType::IntEnum->value
+                        if ($entry[2] === self::TYPE_INT_ENUM
                             && $entry[4] !== null
                         ) {
                             $value = $entry[4]::fromValue($value);
                         }
                         break;
 
-                    case ShapeType::Float_->value:
-                    case ShapeType::Double->value:
+                    case self::TYPE_FLOAT:
+                    case self::TYPE_DOUBLE:
                         if ($this->idx >= $payloadLength) {
                             $this->malformed();
                         }
@@ -771,9 +952,12 @@ final class CborDeserializer implements ShapeDeserializerInterface
     ): mixed
     {
         switch ($type) {
-            case ShapeType::Blob->value:
-            case ShapeType::String_->value:
-                $info = $this->readInitialByte() & 0x1F;
+            case self::TYPE_BLOB:
+            case self::TYPE_STRING:
+                if ($this->idx >= $this->length) {
+                    $this->malformed();
+                }
+                $info = \ord($this->payload[$this->idx++]) & 0x1F;
                 if ($info >= self::INFO_ONE_BYTE) {
                     return $this->readStringPayload($info);
                 }
@@ -785,7 +969,7 @@ final class CborDeserializer implements ShapeDeserializerInterface
 
                 return \substr($this->payload, $start, $info);
 
-            case ShapeType::Enum->value:
+            case self::TYPE_ENUM:
                 $info = $this->readInitialByte() & 0x1F;
                 if ($info >= self::INFO_ONE_BYTE) {
                     $value = $this->readStringPayload($info);
@@ -802,32 +986,70 @@ final class CborDeserializer implements ShapeDeserializerInterface
                     ? $resolvedTargetClass::fromValue($value)
                     : $value;
 
-            case ShapeType::Boolean->value:
+            case self::TYPE_BOOLEAN:
                 return $this->readInitialByte() === 0xF5;
 
-            case ShapeType::Byte->value:
-            case ShapeType::Short->value:
-            case ShapeType::Integer->value:
-            case ShapeType::Long->value:
+            case self::TYPE_BYTE:
+            case self::TYPE_SHORT:
+            case self::TYPE_INTEGER:
+            case self::TYPE_LONG:
                 return $this->readSignedInteger();
 
-            case ShapeType::IntEnum->value:
+            case self::TYPE_INT_ENUM:
                 $value = $this->readSignedInteger();
                 return $resolvedTargetClass !== null
                     ? $resolvedTargetClass::fromValue($value)
                     : $value;
 
-            case ShapeType::Float_->value:
-            case ShapeType::Double->value:
+            case self::TYPE_FLOAT:
+            case self::TYPE_DOUBLE:
+                $idx = $this->idx;
+                // Read 64-bit and 32-bit floats without helper calls.
+                if ($idx + 9 <= $this->length
+                    && $this->payload[$idx] === "\xFB"
+                ) {
+                    $this->idx = $idx + 9;
+
+                    return (\unpack('E', $this->payload, $idx + 1)
+                        ?: $this->malformed())[1];
+                }
+                if ($idx + 5 <= $this->length
+                    && $this->payload[$idx] === "\xFA"
+                ) {
+                    $this->idx = $idx + 5;
+
+                    return (\unpack('G', $this->payload, $idx + 1)
+                        ?: $this->malformed())[1];
+                }
+
                 return $this->readNumeric();
 
-            case ShapeType::BigInteger->value:
+            case self::TYPE_BIG_INTEGER:
                 return $this->readBigInteger();
 
-            case ShapeType::BigDecimal->value:
+            case self::TYPE_BIG_DECIMAL:
                 return $this->readBigDecimal();
 
-            case ShapeType::Timestamp->value:
+            case self::TYPE_TIMESTAMP:
+                $idx = $this->idx;
+                // Epoch seconds as a 32-bit integer or a 64-bit float.
+                if ($idx + 6 <= $this->length
+                    && $this->payload[$idx] === "\xC1"
+                ) {
+                    $next = $this->payload[$idx + 1];
+                    if ($next === "\x1A") {
+                        $this->idx = $idx + 6;
+
+                        return (float) (\unpack('N', $this->payload, $idx + 2)
+                            ?: $this->malformed())[1];
+                    }
+                    if ($next === "\xFB" && $idx + 10 <= $this->length) {
+                        $this->idx = $idx + 10;
+
+                        return (\unpack('E', $this->payload, $idx + 2)
+                            ?: $this->malformed())[1];
+                    }
+                }
                 $initial = $this->readInitialByte();
                 $major = $initial >> 5;
                 if ($major === self::MAJOR_TAG) {
@@ -862,14 +1084,14 @@ final class CborDeserializer implements ShapeDeserializerInterface
                     default => $this->malformed(),
                 };
 
-            case ShapeType::Structure->value:
+            case self::TYPE_STRUCTURE:
                 static $structExtKey = null;
                 $structExtKey ??= CborSchemaExtensionProvider::key();
                 $targetSchema = $resolvedTargetSchema ?? $schema;
                 /** @var CborSchemaExtension|null $targetInfo */
                 $targetInfo = $targetSchema->getExtension($structExtKey);
                 $nestedMembers = $targetInfo->membersTemplate ?? [];
-                $this->readStruct($targetSchema, $nestedMembers);
+                $this->readStruct($targetSchema, $nestedMembers, $targetInfo);
                 if ($resolvedTargetClass !== null) {
                     return $resolvedTargetClass::fromMembers($nestedMembers);
                 }
@@ -879,7 +1101,7 @@ final class CborDeserializer implements ShapeDeserializerInterface
                     $nestedMembers
                 );
 
-            case ShapeType::Union->value:
+            case self::TYPE_UNION:
                 $targetSchema = $resolvedTargetSchema ?? $schema;
                 static $unionExtKey = null;
                 $unionExtKey ??= CborSchemaExtensionProvider::key();
@@ -888,13 +1110,13 @@ final class CborDeserializer implements ShapeDeserializerInterface
 
                 return $this->readUnion($targetSchema, $unionInfo);
 
-            case ShapeType::List_->value:
+            case self::TYPE_LIST:
                 return $this->readList($schema);
 
-            case ShapeType::Map->value:
+            case self::TYPE_MAP:
                 return $this->readMap($schema);
 
-            case ShapeType::Document->value:
+            case self::TYPE_DOCUMENT:
                 throw new DeserializationException(
                     'rpcv2-cbor does not support'
                     . ' Smithy document shapes.'
@@ -949,6 +1171,16 @@ final class CborDeserializer implements ShapeDeserializerInterface
         $payloadLength = $this->length;
         $sparse = $info->sparse ?? false;
 
+        // 1: short strings, 2: small integers, 0: everything else.
+        $inlineKind = match ($itemType) {
+            self::TYPE_STRING, self::TYPE_BLOB => 1,
+            self::TYPE_BYTE,
+            self::TYPE_SHORT,
+            self::TYPE_INTEGER,
+            self::TYPE_LONG => 2,
+            default => 0,
+        };
+
         while (true) {
             if ($indefinite) {
                 if ($this->idx < $payloadLength
@@ -973,9 +1205,28 @@ final class CborDeserializer implements ShapeDeserializerInterface
                 continue;
             }
 
-            $out[] = $itemType === ShapeType::Union->value
+            if ($inlineKind !== 0 && $this->idx < $payloadLength) {
+                $idx = $this->idx;
+                $head = \ord($payload[$idx]);
+                if ($inlineKind === 1) {
+                    $stringLength = $head & 0x1F;
+                    if ($stringLength < self::INFO_ONE_BYTE
+                        && $idx + 1 + $stringLength <= $payloadLength
+                    ) {
+                        $this->idx = $idx + 1 + $stringLength;
+                        $out[] = \substr($payload, $idx + 1, $stringLength);
+                        continue;
+                    }
+                } elseif ($head < 0x18) {
+                    $this->idx = $idx + 1;
+                    $out[] = $head;
+                    continue;
+                }
+            }
+
+            $out[] = $itemType === self::TYPE_UNION
                 && $unionInfo !== null
-                ? $this->readUnion(
+                ? $this->readUnionItem(
                     $resolvedTargetSchema ?? $itemSchema,
                     $unionInfo
                 )
@@ -1036,6 +1287,16 @@ final class CborDeserializer implements ShapeDeserializerInterface
         $payloadLength = $this->length;
         $sparse = $info->sparse ?? false;
 
+        // 1: short strings, 2: small integers, 0: everything else.
+        $inlineKind = match ($valueType) {
+            self::TYPE_STRING, self::TYPE_BLOB => 1,
+            self::TYPE_BYTE,
+            self::TYPE_SHORT,
+            self::TYPE_INTEGER,
+            self::TYPE_LONG => 2,
+            default => 0,
+        };
+
         while (true) {
             if ($indefinite) {
                 if ($this->idx < $payloadLength
@@ -1050,7 +1311,10 @@ final class CborDeserializer implements ShapeDeserializerInterface
                 break;
             }
 
-            $keyInfo = $this->readInitialByte() & 0x1F;
+            if ($this->idx >= $payloadLength) {
+                $this->malformed();
+            }
+            $keyInfo = \ord($payload[$this->idx++]) & 0x1F;
             // Decode map keys inline.
             if ($keyInfo >= self::INFO_ONE_BYTE) {
                 $key = $this->readStringPayload($keyInfo);
@@ -1073,9 +1337,28 @@ final class CborDeserializer implements ShapeDeserializerInterface
                 continue;
             }
 
-            $out[$key] = $valueType === ShapeType::Union->value
+            if ($inlineKind !== 0 && $this->idx < $payloadLength) {
+                $idx = $this->idx;
+                $head = \ord($payload[$idx]);
+                if ($inlineKind === 1) {
+                    $stringLength = $head & 0x1F;
+                    if ($stringLength < self::INFO_ONE_BYTE
+                        && $idx + 1 + $stringLength <= $payloadLength
+                    ) {
+                        $this->idx = $idx + 1 + $stringLength;
+                        $out[$key] = \substr($payload, $idx + 1, $stringLength);
+                        continue;
+                    }
+                } elseif ($head < 0x18) {
+                    $this->idx = $idx + 1;
+                    $out[$key] = $head;
+                    continue;
+                }
+            }
+
+            $out[$key] = $valueType === self::TYPE_UNION
                 && $unionInfo !== null
-                ? $this->readUnion(
+                ? $this->readUnionItem(
                     $resolvedTargetSchema ?? $valueSchema,
                     $unionInfo
                 )
@@ -1098,6 +1381,9 @@ final class CborDeserializer implements ShapeDeserializerInterface
     private function readSignedInteger(): int
     {
         $initial = $this->readInitialByte();
+        if ($initial < 0x18) {
+            return $initial;
+        }
 
         return $this->readIntegerFromMajorAndInfo(
             $initial >> 5,
@@ -1118,23 +1404,54 @@ final class CborDeserializer implements ShapeDeserializerInterface
      */
     private function readBigInteger(): BigInteger
     {
+        return new BigInteger($this->readBigIntegerValue());
+    }
+
+    /**
+     * Read a bignum as its decimal digits, without building a BigInteger.
+     */
+    private function readBigIntegerValue(): string
+    {
+        // A positive or negative bignum tag with a short byte string.
+        $idx = $this->idx;
+        if ($idx + 2 <= $this->length) {
+            $tag = \ord($this->payload[$idx]);
+            $bytesHead = \ord($this->payload[$idx + 1]);
+            $byteLength = $bytesHead - 0x40;
+            if (($tag === 0xC2 || $tag === 0xC3)
+                && $byteLength >= 0
+                && $byteLength < self::INFO_ONE_BYTE
+                && $byteLength <= $this->settings->maxBigIntegerBytes
+                && $idx + 2 + $byteLength <= $this->length
+            ) {
+                $this->idx = $idx + 2 + $byteLength;
+                $value = CborBigNumber::fromUnsignedBytes(
+                    \substr($this->payload, $idx + 2, $byteLength),
+                    $this->settings->maxBigIntegerBytes
+                );
+
+                return $tag === 0xC2
+                    ? $value
+                    : '-' . CborBigNumber::increment($value);
+            }
+        }
+
         $initial = $this->readInitialByte();
         $major = $initial >> 5;
         $info = $initial & 0x1F;
 
         if ($major === self::MAJOR_POSINT) {
-            return new BigInteger((string) $this->readLengthFromInfo($info));
+            return (string) $this->readLengthFromInfo($info);
         }
         if ($major === self::MAJOR_NEGINT) {
-            return new BigInteger(
-                (string) $this->decodeNegativeInteger(
-                    $this->readLengthFromInfo($info)
-                )
+            return (string) $this->decodeNegativeInteger(
+                $this->readLengthFromInfo($info)
             );
         }
+
         return $this->readBigIntegerFromTagInfo(
             $this->readLengthFromInfo($info)
-        );
+        )->value;
     }
 
     /**
@@ -1142,6 +1459,23 @@ final class CborDeserializer implements ShapeDeserializerInterface
      */
     private function readBigDecimal(): BigDecimal
     {
+        // A decimal-fraction tag with its two-entry array head.
+        $idx = $this->idx;
+        if ($idx + 2 <= $this->length
+            && $this->payload[$idx] === "\xC4"
+            && $this->payload[$idx + 1] === "\x82"
+        ) {
+            $this->idx = $idx + 2;
+            $exponent = $this->readBigIntegerValue();
+            $mantissa = $this->readBigIntegerValue();
+
+            return new BigDecimal(
+                $exponent === '0'
+                    ? $mantissa
+                    : $mantissa . 'e' . $exponent
+            );
+        }
+
         $initial = $this->readInitialByte();
         $info = $initial & 0x1F;
         $this->readLengthFromInfo($info);
@@ -1367,8 +1701,8 @@ final class CborDeserializer implements ShapeDeserializerInterface
             $this->malformed();
         }
 
-        $exponent = $this->readBigInteger()->value;
-        $mantissa = $this->readBigInteger()->value;
+        $exponent = $this->readBigIntegerValue();
+        $mantissa = $this->readBigIntegerValue();
 
         return new BigDecimal(
             $exponent === '0'

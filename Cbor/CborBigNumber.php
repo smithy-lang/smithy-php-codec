@@ -52,6 +52,43 @@ final class CborBigNumber
             return '0';
         }
 
+        // Up to eight bytes fit a PHP integer unless the top bit is set.
+        if ($length <= 8) {
+            $unsigned = \unpack('J', \str_pad($bytes, 8, "\0", STR_PAD_LEFT));
+            if ($unsigned !== false && $unsigned[1] >= 0) {
+                return (string) $unsigned[1];
+            }
+        }
+
+        // Nine to twelve bytes are H * 2^64 + M * 2^32 + L with 32-bit words.
+        // The sum splits into three base-10^9 limbs, using 2^32 = 4 * 10^9
+        // + 294967296 and 2^64 = 18 * 10^18 + 446744073 * 10^9 + 709551616.
+        // Every intermediate value stays below 2^63.
+        if ($length <= 12) {
+            $words = \unpack(
+                'N3',
+                \str_pad($bytes, 12, "\0", STR_PAD_LEFT)
+            );
+            if ($words !== false) {
+                [1 => $high, 2 => $middle, 3 => $low] = $words;
+                $sum = $low + ($middle * 294967296) + ($high * 709551616);
+                $limb0 = $sum % self::LIMB_BASE;
+                $sum = \intdiv($sum, self::LIMB_BASE)
+                    + ($middle * 4)
+                    + ($high * 446744073);
+                $limb1 = $sum % self::LIMB_BASE;
+                $limb2 = \intdiv($sum, self::LIMB_BASE) + ($high * 18);
+
+                if ($limb2 !== 0) {
+                    return \sprintf('%d%09d%09d', $limb2, $limb1, $limb0);
+                }
+
+                return $limb1 !== 0
+                    ? \sprintf('%d%09d', $limb1, $limb0)
+                    : (string) $limb0;
+            }
+        }
+
         $limbs = [0];
         $offset = 0;
         while ($offset < $length) {
