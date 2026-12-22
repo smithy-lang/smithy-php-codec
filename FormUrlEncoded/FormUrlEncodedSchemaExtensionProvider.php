@@ -273,41 +273,38 @@ final class FormUrlEncodedSchemaExtensionProvider
         // both member schemas. Flattened maps skip the entry wrapper
         // (`.entry.N.key` becomes just `.N.key` under the outer
         // member's key path).
-        if ($schema->type === ShapeType::Map->value) {
-            $mapKey = $schema->getMapKey();
-            $mapValue = $schema->getMapValue();
-            $flattened = $schema->hasTrait(Schema::T_XML_FLATTENED);
-            $keyName = $mapKey?->getTrait(Schema::T_XML_NAME) ?? 'key';
-            $valueName = $mapValue?->getTrait(Schema::T_XML_NAME) ?? 'value';
-            $keyName = self::encodeQuerySegment($keyName);
-            $valueName = self::encodeQuerySegment($valueName);
+        $mapKey = $schema->getMapKey();
+        $mapValue = $schema->getMapValue();
+        $flattened = $schema->hasTrait(Schema::T_XML_FLATTENED);
+        $keyName = $mapKey?->getTrait(Schema::T_XML_NAME) ?? 'key';
+        $valueName = $mapValue?->getTrait(Schema::T_XML_NAME) ?? 'value';
+        $keyName = self::encodeQuerySegment($keyName);
+        $valueName = self::encodeQuerySegment($valueName);
 
-            // Map-of-timestamp values: same trait-lift-to-provider
-            // pattern as list timestamps above.
-            $mapValueTsFmt = null;
-            if ($mapValue !== null
-                && $mapValue->type === ShapeType::Timestamp->value
-            ) {
-                $mapValueTsFmt = TimestampFormat::fromTraitString(
-                    $mapValue->getTrait(Schema::T_TIMESTAMP_FORMAT)
-                );
-            }
-
-            return new FormUrlEncodedSchemaExtension(
-                flattened: $flattened,
-                mapKeyName: $keyName,
-                mapKeyAssignment: $keyName . '=',
-                mapValueName: $valueName,
-                mapValueAssignment: $valueName . '=',
-                mapValueSchema: $mapValue,
-                mapValueType: $mapValue?->type,
-                mapValueTimestampFormat: $mapValueTsFmt,
-                memberMapEntryPrefix: $flattened
-                    ? $resolvedMemberWireName . '.'
-                    : $resolvedMemberWireName . '.entry.'
+        // Map-of-timestamp values: same trait-lift-to-provider
+        // pattern as list timestamps above.
+        $mapValueTsFmt = null;
+        if ($mapValue !== null
+            && $mapValue->type === ShapeType::Timestamp->value
+        ) {
+            $mapValueTsFmt = TimestampFormat::fromTraitString(
+                $mapValue->getTrait(Schema::T_TIMESTAMP_FORMAT)
             );
         }
-        return null;
+
+        return new FormUrlEncodedSchemaExtension(
+            flattened: $flattened,
+            mapKeyName: $keyName,
+            mapKeyAssignment: $keyName . '=',
+            mapValueName: $valueName,
+            mapValueAssignment: $valueName . '=',
+            mapValueSchema: $mapValue,
+            mapValueType: $mapValue?->type,
+            mapValueTimestampFormat: $mapValueTsFmt,
+            memberMapEntryPrefix: $flattened
+                ? $resolvedMemberWireName . '.'
+                : $resolvedMemberWireName . '.entry.'
+        );
     }
 
     /**
